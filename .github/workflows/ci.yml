@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose file is valid (with the example settings)
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+      - name: Shell scripts parse
+        run: |
+          sh -n init/aws-init.sh
+          bash -n scripts/get-services.sh
+      - name: No real .env committed
+        run: test -z "$(git ls-files .env)"

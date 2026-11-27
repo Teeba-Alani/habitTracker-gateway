@@ -1,0 +1,208 @@
+# Habit Tracker (Group 03): the whole system in one command.
+#   bash scripts/get-services.sh   (gets the code of every service into ./services)
+#   cp .env.example .env           (then change the passwords and the internal token)
+#   docker compose up --build
+# Website: http://localhost:8080   Gateway API: http://localhost:3000/api
+#
+# This repo only holds the wiring. The code comes from each member's repo: run  bash scripts/get-services.sh
+# first (clones or updates them into ./services). To use folders you already have, set e.g.
+# SERVICE_A_CONTEXT=../habits-service in .env.
+# Inside this network services reach each other by NAME (service-a, gateway, floci...), never localhost.
+
+name: habit-tracker
+
+x-aws: &aws
+  AWS_ENDPOINT_URL: http://floci:4566   # Floci = AWS on this machine. Remove these 4 lines on real AWS (use an IAM role).
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+
+x-db-url: &db-url postgresql://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/habittracker
+
+x-node-health: &node-health
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
+
+services:
+  # ---------- infrastructure ----------
+  postgres:                     # one database; every service keeps its own tables (habits.*, streaks_*, time_*, gw_*)
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: habittracker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d habittracker"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  floci:                        # local AWS: Cognito, KMS, Secrets Manager, CloudWatch, S3
+    image: floci/floci@sha256:a0fbf944d7f338cc0856f1ef83831ea749ff2be71956eb7a7fce08fc21458e19
+    environment:
+      FLOCI_HOSTNAME: floci     # tokens are issued by http://floci:4566/<pool>, which the gateway checks
+      FLOCI_STORAGE_MODE: persistent
+      FLOCI_STORAGE_PERSISTENT_PATH: /app/data
+    volumes:
+      - floci-data:/app/data
+    ports:
+      - "127.0.0.1:${FLOCI_PORT:-4566}:4566"   # only so you can look inside with the AWS CLI
+
+  aws-init:                     # one-shot: creates the AWS resources and writes the Cognito ids to /config
+    image: amazon/aws-cli:2.22.35
+    depends_on: [floci]
+    environment:
+      <<: *aws
+    volumes:
+      - ./init/aws-init.sh:/init/aws-init.sh:ro
+      - config:/config
+    entrypoint: ["/bin/sh", "/init/aws-init.sh"]
+    restart: "no"
+
+  # ---------- one-shot jobs: tables and the admin account ----------
+  migrate-a:
+    build: { context: "${SERVICE_A_CONTEXT:-./services/service-a}" }
+    image: habit-tracker/service-a
+    command: ["node", "scripts/migrate.js"]
+    environment: { DATABASE_URL: *db-url }
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+
+  migrate-b:
+    build: { context: "${SERVICE_B_CONTEXT:-./services/service-b}" }
+    image: habit-tracker/service-b
+    command: ["node", "scripts/migrate.js"]
+    environment: { DATABASE_URL: *db-url }
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+
+  migrate-c:
+    build: { context: "${SERVICE_C_CONTEXT:-./services/service-c}" }
+    image: habit-tracker/service-c
+    command: ["node", "scripts/db-init.js"]
+    environment: { DATABASE_URL: *db-url }
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+
+  migrate-gateway:
+    build: { context: "${GATEWAY_CONTEXT:-./services/service-c/shared-service}" }
+    image: habit-tracker/gateway
+    command: ["node", "scripts/db-init.js"]
+    environment: { DATABASE_URL: *db-url }
+    depends_on: { postgres: { condition: service_healthy } }
+    restart: "no"
+
+  seed-admin:                   # the only way to create an admin (nobody can sign up as one, contract 3.3)
+    image: habit-tracker/gateway
+    entrypoint: ["/bin/sh", "-c", ". /config/cognito.env && exec node scripts/seed-admin.js"]
+    environment:
+      <<: *aws
+      DATABASE_URL: *db-url
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL in .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      ADMIN_NAME: ${ADMIN_NAME:-Admin}
+    volumes: [config:/config:ro]
+    depends_on:
+      aws-init: { condition: service_completed_successfully }
+      migrate-gateway: { condition: service_completed_successfully }
+    restart: "no"
+
+  # ---------- the three services ----------
+  service-a:                    # Habits (Ahmed)
+    image: habit-tracker/service-a
+    environment:
+      <<: *aws
+      PORT: 3001
+      DATABASE_URL: *db-url
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      SERVICE_B_URL: http://service-b:3002
+      SERVICE_C_URL: http://service-c:3003
+      CLOUDWATCH_LOG_GROUP: /habit-tracker/habits-service
+    depends_on:
+      migrate-a: { condition: service_completed_successfully }
+      aws-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      <<: *node-health
+    restart: unless-stopped
+
+  service-b:                    # Streaks and checklists (Teeba)
+    image: habit-tracker/service-b
+    environment:
+      <<: *aws
+      PORT: 3002
+      DATABASE_URL: *db-url
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      HABITS_SERVICE_URL: http://service-a:3001
+      CLOUDWATCH_LOG_GROUP: /habit-tracker/streaks-service
+    depends_on:
+      migrate-b: { condition: service_completed_successfully }
+      aws-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  service-c:                    # Time management (Adam)
+    image: habit-tracker/service-c
+    environment:
+      <<: *aws
+      PORT: 3003
+      DATABASE_URL: *db-url
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      HABITS_SERVICE_URL: http://service-a:3001
+      STREAKS_SERVICE_URL: http://service-b:3002
+      FRONTEND_URL: http://localhost:${FRONTEND_PORT:-8080}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: http://localhost:${GATEWAY_PORT:-3000}/api/integrations/google/callback
+      KMS_KEY_ID: alias/time-service-google-tokens
+      CLOUDWATCH_LOG_GROUP: /habit-tracker/time-service
+      BACKUP_BUCKET: time-service-backups
+    depends_on:
+      migrate-c: { condition: service_completed_successfully }
+      aws-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  # ---------- the gateway (shared service: Cognito accounts, admin, audit log, routing) ----------
+  gateway:
+    image: habit-tracker/gateway
+    entrypoint: ["/bin/sh", "-c", ". /config/cognito.env && exec node src/server.js"]
+    environment:
+      <<: *aws
+      PORT: 3000
+      DATABASE_URL: *db-url
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN in .env}
+      HABITS_SERVICE_URL: http://service-a:3001
+      STREAKS_SERVICE_URL: http://service-b:3002
+      TIME_SERVICE_URL: http://service-c:3003
+      CORS_ORIGIN: http://localhost:${FRONTEND_PORT:-8080}
+      TRUST_PROXY: "true"       # the website's nginx sets X-Forwarded-For to the real visitor address
+      CLOUDWATCH_LOG_GROUP: /habit-tracker/gateway
+    volumes: [config:/config:ro]
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-3000}:3000"   # only for the Google Calendar callback; the website uses /api
+    depends_on:
+      migrate-gateway: { condition: service_completed_successfully }
+      seed-admin: { condition: service_completed_successfully }
+      service-a: { condition: service_started }
+      service-b: { condition: service_started }
+      service-c: { condition: service_started }
+    restart: unless-stopped
+
+  # ---------- the website ----------
+  frontend:
+    build: { context: "${FRONTEND_CONTEXT:-./services/frontend}" }
+    image: habit-tracker/frontend
+    environment:
+      API_UPSTREAM: http://gateway:3000
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      gateway: { condition: service_started }
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  floci-data:
+  config:
