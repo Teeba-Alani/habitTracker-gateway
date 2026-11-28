@@ -27,7 +27,7 @@ jobs:
           docker compose -f aws/docker-compose.ec2.yml --env-file aws/.env config --quiet
       - name: CloudFormation template is valid YAML with every requirement
         run: |
-          for r in AWS::EC2::VPC AWS::AutoScaling::AutoScalingGroup AWS::ElasticLoadBalancingV2::LoadBalancer AWS::CloudFront::Distribution AWS::ApiGateway::RestApi AWS::WAFv2::WebACL AWS::DLM::LifecyclePolicy AWS::Backup::BackupPlan AWS::EC2::Instance; do grep -q "Type: $r" aws/habit-tracker.yaml || { echo "missing $r"; exit 1; }; done
+          for r in AWS::EC2::VPC AWS::AutoScaling::AutoScalingGroup AWS::ElasticLoadBalancingV2::LoadBalancer AWS::CloudFront::Distribution AWS::ApiGateway::RestApi AWS::WAFv2::WebACL AWS::DLM::LifecyclePolicy AWS::Backup::BackupPlan AWS::EC2::Instance AWS::CloudTrail::Trail AWS::Config::ConfigurationRecorder AWS::CUR::ReportDefinition AWS::Budgets::Budget AWS::CloudWatch::Dashboard AWS::FIS::ExperimentTemplate; do grep -q "Type: $r" aws/habit-tracker.yaml || { echo "missing $r"; exit 1; }; done
           ! grep -q "AWS::RDS" aws/habit-tracker.yaml
       - name: No real .env committed
         run: test -z "$(git ls-files .env)"

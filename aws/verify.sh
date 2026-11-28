@@ -111,8 +111,22 @@ for i in $(seq 1 30); do N=$(q autoscaling describe-auto-scaling-groups --auto-s
 check "scaled back in to 2 servers" "$N" 2
 
 echo "== Monitoring"
-check "alarms created (servers, 5xx, API, WAF, database x3)" "$(q cloudwatch describe-alarms --alarm-name-prefix $STACK- --query 'length(MetricAlarms)')" 7
+check "alarms (servers, 5xx, API, WAF, database x3, security x3)" "$(q cloudwatch describe-alarms --alarm-name-prefix $STACK- --query 'length(MetricAlarms)')" 10
 check "database server auto-recovery alarm" "$(q cloudwatch describe-alarms --alarm-names $STACK-db-auto-recover --query 'MetricAlarms[0].AlarmActions[0]' | grep -c ec2:recover)" 1
+check "CloudWatch dashboard (7 widgets)" "$(q cloudwatch get-dashboard --dashboard-name $STACK --query DashboardBody | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{console.log(JSON.parse(d).widgets.length)}catch{console.log(0)}})')" 7
+check "security metric filters on the trail (unauthorized calls, security changes, root use)" "$(q logs describe-metric-filters --log-group-name /$STACK/cloudtrail --query 'length(metricFilters)')" 3
+live_or_template "X-Ray group for failing / slow requests" "$(q xray get-groups --query "length(Groups[?GroupName=='$STACK-errors'])")" 1 'Type: AWS::XRay::Group'
+
+echo "== Audit, compliance, cost, archive"
+check "CloudTrail: multi-region, tamper-evident, recording" "$(q cloudtrail describe-trails --trail-name-list $STACK-trail --query 'trailList[0].[IsMultiRegionTrail,LogFileValidationEnabled]' | tr '\t' ' ') $(q cloudtrail get-trail-status --name $STACK-trail --query IsLogging)" "True True True"
+check "AWS Config recorder is recording everything" "$(q configservice describe-configuration-recorder-status --configuration-recorder-names $STACK-recorder --query 'ConfigurationRecordersStatus[0].recording') $(q configservice describe-configuration-recorders --configuration-recorder-names $STACK-recorder --query 'ConfigurationRecorders[0].recordingGroup.allSupported')" "True True"
+check "AWS Config rules" "$(q configservice describe-config-rules --query 'length(ConfigRules)')" 7
+check "Cost and Usage Report (daily, Parquet)" "$(q cur describe-report-definitions --query "ReportDefinitions[?ReportName=='$STACK-cost-and-usage'].[TimeUnit,Format] | [0]" | tr '\t' ' ')" "DAILY Parquet"
+check "monthly budget with alerts" "$(q budgets describe-budgets --account-id $(q sts get-caller-identity --query Account) --query "length(Budgets[?BudgetName=='$STACK-monthly'])")" 1
+ARCHIVE=$(res LogArchiveBucket)
+check "log archive: Glacier after 90 days, Deep Archive after 1 year" "$(q s3api get-bucket-lifecycle-configuration --bucket $ARCHIVE --query 'Rules[0].Transitions[].StorageClass' | tr '\t' ' ')" "GLACIER DEEP_ARCHIVE"
+check "backups: Glacier after 30 days" "$(q s3api get-bucket-lifecycle-configuration --bucket $(res BackupBucket) --query "Rules[?ID=='backups-to-glacier-then-expire'].Transitions[0].StorageClass | [0]")" GLACIER
+check "FIS experiment: kill one app server, stop if users see errors" "$(q fis list-experiment-templates --query "length(experimentTemplates[?starts_with(description, 'Terminate one app server')])")" 1
 
 echo
 echo "== $PASS passed, $FAIL failed"

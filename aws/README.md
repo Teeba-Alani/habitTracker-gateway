@@ -27,7 +27,13 @@ Floci (local test) and to a real AWS account in **us-east-1** (CloudFront's WAF 
 | **Database** | PostgreSQL 16 on **one dedicated EC2 server** (not in the Auto Scaling group). Separate encrypted EBS data disk (kept as a snapshot if the stack is deleted). SSL only, scram-sha-256, only the two app subnets, only user `habitapp`. Password generated into Secrets Manager |
 | **Scheduled snapshots** | DLM: database server disks every day 03:00 UTC (keep 7) and every Sunday (keep 4) |
 | **Backup and recovery** | AWS Backup: whole database server daily (35 days) and monthly (1 year, cold storage after 30 days) in a KMS-encrypted vault. `pg_dump` every night 01:30 UTC to S3 (KMS, kept 35 days). Auto-recovery alarm moves the database server to healthy hardware; reboot alarm for OS failures. App servers hold no data (they are rebuilt) |
-| **Monitoring** | Alarms → SNS (optional e-mail): unhealthy servers, 5xx, API 4xx spike, WAF blocks, database CPU, database auto-recover / reboot; failed backup jobs (EventBridge) |
+| **Monitoring (CloudWatch)** | Dashboard (alarms, load balancer, app servers, API Gateway, WAF, database server, refused requests from the gateway logs). Alarms → SNS (optional e-mail): unhealthy servers, 5xx, API 4xx spike, WAF blocks, database CPU, database auto-recover / reboot, unauthorized AWS calls, security changes, root account use; failed backups and Config rule breaks via EventBridge |
+| **CloudTrail** | Every AWS API call, all regions, log file validation (tamper-evident), to the log archive and to CloudWatch Logs, where three metric filters drive the security alarms |
+| **AWS Config** | Records every resource configuration and its history; 7 rules: encrypted volumes, no open SSH, IMDSv2, no public S3, VPC flow logs, CloudTrail on, no admin IAM policies |
+| **Cost and Usage Report + Budget** | Daily CUR in Parquet (query it with Athena) in the log archive; monthly budget (default USD 100) alerts at 80 % spent and when the forecast passes 100 % |
+| **S3 Glacier** | Log archive (CloudTrail, Config, CUR): Glacier after 90 days, Deep Archive after 1 year, kept 3 years. Backup exports: Glacier after 30 days. AWS Backup monthly copies: cold storage after 30 days |
+| **AWS Artifact** | No API: compliance reports (SOC 1/2/3, ISO 27001, PCI DSS) are downloaded from the AWS console, Artifact → Reports |
+| **Testing tools** | X-Ray: API Gateway traces every request, group for failing / slow ones. FIS: experiment that terminates one app server and stops if users see 5xx errors (proves Auto Scaling self-healing) |
 
 ## Deploy
 
@@ -36,7 +42,7 @@ bash scripts/get-services.sh              # code of every service into ./service
 bash aws/deploy.sh aws                    # or: floci   (optional: ALERT_EMAIL=you@x.com ADMIN_EMAIL=...)
 bash aws/push-images.sh aws               # build the five images, push to ECR
 aws autoscaling start-instance-refresh --auto-scaling-group-name habit-tracker-asg   # servers pick up the images
-bash aws/verify.sh aws                    # 42 checks, plus snapshot, backup and scaling tests
+bash aws/verify.sh aws                    # 53 checks, plus snapshot, backup and scaling tests
 ```
 
 The website is the `WebsiteUrl` output. The first admin is `admin@example.com` (or `ADMIN_EMAIL`); its password
@@ -56,8 +62,8 @@ sudo -u postgres pg_restore --clean --if-exists -d habittracker /tmp/restore.dum
 ## Tested on Floci
 
 `deploy.sh floci`, then the real start scripts were run inside the Floci EC2 servers (Amazon Linux 2023),
-the app stack ran inside the app subnet against the EC2 database, and `verify.sh floci` passed 42/42. Floci accepts
+the app stack ran inside the app subnet against the EC2 database, and `verify.sh floci` passed 53/53. CloudTrail security alarms were tested by sending CloudTrail-format records (all three alarms went to ALARM); self-healing by terminating an app server (replaced in about 15 s). Floci accepts
 but does not keep a few settings (launch template disk encryption, CloudFront's WAF link, API stage throttling),
-does not create DLM / Backup plans from CloudFormation (they were created through its APIs with the same
-settings) and has no EBS `CreateSnapshot`; `verify.sh` says so on those lines. On real AWS every line reads the
+does not create DLM / Backup plans, the Config recorder, the CUR, the budget or the FIS template from CloudFormation (they were created through its APIs with the same
+settings) has no EBS `CreateSnapshot`, no X-Ray groups, does not record CloudTrail events and runs FIS only in safe emulation mode; `verify.sh` says so on those lines. On real AWS every line reads the
 live resource.

@@ -55,6 +55,10 @@ Parameters:
   ComposeUrl:
     Type: String
     Default: https://raw.githubusercontent.com/Teeba-Alani/habitTracker-gateway/main/aws/docker-compose.ec2.yml
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 100
+    Description: Monthly AWS budget; an alert goes out at 80% spent and when the forecast passes 100%.
   EnableShieldAdvanced:
     Type: String
     Default: 'false'
@@ -249,6 +253,12 @@ Resources:
             Principal: { AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root' }
             Action: 'kms:*'
             Resource: '*'
+          - Sid: AlertServicesUseKeyForTopic
+            Effect: Allow
+            Principal: { Service: [cloudwatch.amazonaws.com, events.amazonaws.com, budgets.amazonaws.com, config.amazonaws.com, backup.amazonaws.com] }
+            Action: [kms:Decrypt, kms:GenerateDataKey*]
+            Resource: '*'
+            Condition: { StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' } }
   DataKeyAlias:
     Type: AWS::KMS::Alias
     Properties: { AliasName: !Sub 'alias/${Project}-data', TargetKeyId: !Ref DataKey }
@@ -999,7 +1009,20 @@ Resources:
   # =====================================================================================================
   AlertsTopic:
     Type: AWS::SNS::Topic
-    Properties: { TopicName: !Sub '${Project}-alerts', KmsMasterKeyId: alias/aws/sns }
+    Properties: { TopicName: !Sub '${Project}-alerts', KmsMasterKeyId: !Ref DataKey }   # project key: AWS's default SNS key cannot be used by alarms
+  AlertsTopicPolicy:                 # which AWS services may publish alerts
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AwsServicesPublish
+            Effect: Allow
+            Principal: { Service: [cloudwatch.amazonaws.com, events.amazonaws.com, budgets.amazonaws.com, config.amazonaws.com, backup.amazonaws.com] }
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition: { StringEquals: { 'aws:SourceAccount': !Ref 'AWS::AccountId' } }
   AlertsEmail:
     Type: AWS::SNS::Subscription
     Condition: HasAlertEmail
@@ -1122,6 +1145,352 @@ Resources:
         detail: { state: [FAILED, ABORTED, EXPIRED] }
       Targets: [{ Arn: !Ref AlertsTopic, Id: alerts }]
 
+  # =====================================================================================================
+  # 12. Audit, compliance, cost and log archive
+  #   - CloudTrail: every AWS API call (who did what, when, from where), multi-region, tamper-evident
+  #     (log file validation), to the log archive and to CloudWatch Logs with security alarms
+  #   - AWS Config: records every resource's configuration history and checks it against rules
+  #   - Cost and Usage Report + a monthly budget alert
+  #   - Log archive bucket: S3 -> Glacier after 90 days -> Deep Archive after 1 year, kept 3 years
+  #   - AWS Artifact has no API: compliance reports (SOC, ISO, PCI) are downloaded in the console
+  # =====================================================================================================
+  LogArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub '${Project}-log-archive-${AWS::AccountId}'
+      VersioningConfiguration: { Status: Enabled }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 } }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: logs-to-glacier-then-deep-archive
+            Status: Enabled
+            Transitions:
+              - { TransitionInDays: 90, StorageClass: GLACIER }
+              - { TransitionInDays: 365, StorageClass: DEEP_ARCHIVE }
+            ExpirationInDays: 1095
+            NoncurrentVersionExpirationInDays: 30
+  LogArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogArchiveBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyWithoutTls
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt LogArchiveBucket.Arn, !Sub '${LogArchiveBucket.Arn}/*']
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+          - Sid: ServicesCheckBucket
+            Effect: Allow
+            Principal: { Service: [cloudtrail.amazonaws.com, config.amazonaws.com, billingreports.amazonaws.com] }
+            Action: [s3:GetBucketAcl, s3:GetBucketPolicy, s3:ListBucket]
+            Resource: !GetAtt LogArchiveBucket.Arn
+          - Sid: CloudTrailWrites
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${LogArchiveBucket.Arn}/cloudtrail/AWSLogs/${AWS::AccountId}/*'
+            Condition: { StringEquals: { 's3:x-amz-acl': bucket-owner-full-control } }
+          - Sid: ConfigWrites
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${LogArchiveBucket.Arn}/config/AWSLogs/${AWS::AccountId}/*'
+            Condition: { StringEquals: { 's3:x-amz-acl': bucket-owner-full-control } }
+          - Sid: BillingReportsWrite
+            Effect: Allow
+            Principal: { Service: billingreports.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub '${LogArchiveBucket.Arn}/cur/*'
+
+  CloudTrailLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/cloudtrail', RetentionInDays: 90 }
+  CloudTrailLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: cloudtrail.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: write-trail-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub '${CloudTrailLogGroup.Arn}'
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: LogArchiveBucketPolicy
+    Properties:
+      TrailName: !Sub '${Project}-trail'
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true       # digest files prove the logs were not changed afterwards
+      S3BucketName: !Ref LogArchiveBucket
+      S3KeyPrefix: cloudtrail
+      CloudWatchLogsLogGroupArn: !GetAtt CloudTrailLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt CloudTrailLogsRole.Arn
+
+  # Security alarms on the trail (CIS AWS Foundations style)
+  UnauthorizedApiCallsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.errorCode = "*UnauthorizedOperation") || ($.errorCode = "AccessDenied*") }'
+      MetricTransformations: [{ MetricNamespace: !Sub '${Project}/Security', MetricName: UnauthorizedApiCalls, MetricValue: '1', DefaultValue: 0 }]
+  UnauthorizedApiCallsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-unauthorized-api-calls'
+      AlarmDescription: Someone or something keeps calling AWS APIs it is not allowed to.
+      Namespace: !Sub '${Project}/Security'
+      MetricName: UnauthorizedApiCalls
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  SecurityChangesFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ ($.eventSource = "iam.amazonaws.com" && ($.eventName = "Put*Policy" || $.eventName = "Attach*Policy" || $.eventName = "Detach*Policy" || $.eventName = "Delete*Policy" || $.eventName = "CreatePolicyVersion")) || $.eventName = "AuthorizeSecurityGroupIngress" || $.eventName = "RevokeSecurityGroupIngress" || $.eventName = "StopLogging" || $.eventName = "DeleteTrail" || $.eventName = "ScheduleKeyDeletion" || $.eventName = "DisableKey" }'
+      MetricTransformations: [{ MetricNamespace: !Sub '${Project}/Security', MetricName: SecurityChanges, MetricValue: '1', DefaultValue: 0 }]
+  SecurityChangesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-security-changes'
+      AlarmDescription: IAM policies, security groups, CloudTrail or KMS keys were changed.
+      Namespace: !Sub '${Project}/Security'
+      MetricName: SecurityChanges
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  RootUsageFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref CloudTrailLogGroup
+      FilterPattern: '{ $.userIdentity.type = "Root" && $.userIdentity.invokedBy NOT EXISTS && $.eventType != "AwsServiceEvent" }'
+      MetricTransformations: [{ MetricNamespace: !Sub '${Project}/Security', MetricName: RootAccountUsage, MetricValue: '1', DefaultValue: 0 }]
+  RootUsageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-root-account-used'
+      AlarmDescription: The AWS root account was used (it should never be needed day to day).
+      Namespace: !Sub '${Project}/Security'
+      MetricName: RootAccountUsage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: config.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWS_ConfigRole]
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: !Sub '${Project}-recorder'
+      RoleARN: !GetAtt ConfigRole.Arn
+      RecordingGroup: { AllSupported: true, IncludeGlobalResourceTypes: true }
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    DependsOn: LogArchiveBucketPolicy
+    Properties:
+      Name: !Sub '${Project}-delivery'
+      S3BucketName: !Ref LogArchiveBucket
+      S3KeyPrefix: config
+      SnsTopicARN: !Ref AlertsTopic
+      ConfigSnapshotDeliveryProperties: { DeliveryFrequency: TwentyFour_Hours }
+  ConfigRuleEncryptedVolumes:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: encrypted-volumes
+      Description: Every EBS disk must be encrypted.
+      Source: { Owner: AWS, SourceIdentifier: ENCRYPTED_VOLUMES }
+  ConfigRuleNoOpenSsh:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: restricted-ssh
+      Description: No security group may open SSH (22) to the internet.
+      Source: { Owner: AWS, SourceIdentifier: INCOMING_SSH_DISABLED }
+  ConfigRuleImdsV2:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: ec2-imdsv2-check
+      Description: EC2 instances must use IMDSv2 only.
+      Source: { Owner: AWS, SourceIdentifier: EC2_IMDSV2_CHECK }
+  ConfigRuleS3NotPublic:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: s3-bucket-public-read-prohibited
+      Description: No S3 bucket may be publicly readable.
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED }
+  ConfigRuleFlowLogs:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: vpc-flow-logs-enabled
+      Description: The VPC must have flow logs.
+      Source: { Owner: AWS, SourceIdentifier: VPC_FLOW_LOGS_ENABLED }
+  ConfigRuleCloudTrail:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: cloudtrail-enabled
+      Description: CloudTrail must be recording.
+      Source: { Owner: AWS, SourceIdentifier: CLOUD_TRAIL_ENABLED }
+  ConfigRuleNoAdminPolicies:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: iam-policy-no-statements-with-admin-access
+      Description: No IAM policy may allow "*" on "*".
+      Source: { Owner: AWS, SourceIdentifier: IAM_POLICY_NO_STATEMENTS_WITH_ADMIN_ACCESS }
+  ConfigNonCompliantRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Tell us when a resource breaks one of the Config rules.
+      EventPattern:
+        source: [aws.config]
+        detail-type: [Config Rules Compliance Change]
+        detail: { newEvaluationResult: { complianceType: [NON_COMPLIANT] } }
+      Targets: [{ Arn: !Ref AlertsTopic, Id: alerts }]
+
+  CostAndUsageReport:
+    Type: AWS::CUR::ReportDefinition
+    DependsOn: LogArchiveBucketPolicy
+    Properties:
+      ReportName: !Sub '${Project}-cost-and-usage'
+      TimeUnit: DAILY
+      Format: Parquet                # columnar: can be queried directly with Athena
+      Compression: Parquet
+      AdditionalSchemaElements: [RESOURCES]
+      S3Bucket: !Ref LogArchiveBucket
+      S3Prefix: cur
+      S3Region: !Ref 'AWS::Region'
+      RefreshClosedReports: true
+      ReportVersioning: OVERWRITE_REPORT
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${Project}-monthly'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyBudgetUsd, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref AlertsTopic }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref AlertsTopic }]
+
+  # =====================================================================================================
+  # 13. Seeing and testing: CloudWatch dashboard, X-Ray (API Gateway traces), FIS (break a server on purpose)
+  # =====================================================================================================
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${Project}'
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"alarm","x":0,"y":0,"width":24,"height":4,"properties":{"title":"Alarms","alarms":[
+             "${UnhealthyServersAlarm.Arn}","${Server5xxAlarm.Arn}","${Api4xxAlarm.Arn}","${WafBlockedAlarm.Arn}",
+             "${DbCpuAlarm.Arn}","${DbAutoRecoverAlarm.Arn}","${UnauthorizedApiCallsAlarm.Arn}","${SecurityChangesAlarm.Arn}","${RootUsageAlarm.Arn}"]}},
+           {"type":"metric","x":0,"y":4,"width":12,"height":6,"properties":{"title":"Load balancer: requests, 5xx, response time","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[
+             ["AWS/ApplicationELB","RequestCount","LoadBalancer","${AlbName}"],
+             [".","HTTPCode_Target_5XX_Count",".","."],
+             [".","TargetResponseTime",".",".",{"stat":"Average","yAxis":"right"}]]}},
+           {"type":"metric","x":12,"y":4,"width":12,"height":6,"properties":{"title":"App servers: CPU and count","region":"${AWS::Region}","period":60,"metrics":[
+             ["AWS/EC2","CPUUtilization","AutoScalingGroupName","${AutoScalingGroup}",{"stat":"Average"}],
+             ["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${AutoScalingGroup}",{"stat":"Maximum","yAxis":"right"}]]}},
+           {"type":"metric","x":0,"y":10,"width":12,"height":6,"properties":{"title":"API Gateway: calls, 4xx, 5xx, latency","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[
+             ["AWS/ApiGateway","Count","ApiName","${Project}-api","Stage","prod"],
+             [".","4XXError",".",".",".","."],
+             [".","5XXError",".",".",".","."],
+             [".","Latency",".",".",".",".",{"stat":"Average","yAxis":"right"}]]}},
+           {"type":"metric","x":12,"y":10,"width":12,"height":6,"properties":{"title":"WAF: allowed vs blocked","region":"${AWS::Region}","stat":"Sum","period":300,"metrics":[
+             ["AWS/WAFV2","AllowedRequests","WebACL","${Project}-regional","Region","${AWS::Region}","Rule","ALL"],
+             [".","BlockedRequests",".",".",".",".",".","."]]}},
+           {"type":"metric","x":0,"y":16,"width":12,"height":6,"properties":{"title":"Database server: CPU and status checks","region":"${AWS::Region}","period":60,"metrics":[
+             ["AWS/EC2","CPUUtilization","InstanceId","${DbServer}",{"stat":"Average"}],
+             [".","StatusCheckFailed",".",".",{"stat":"Maximum","yAxis":"right"}]]}},
+           {"type":"log","x":12,"y":16,"width":12,"height":6,"properties":{"title":"Gateway: refused requests (401/403/429)","region":"${AWS::Region}","view":"table",
+             "query":"SOURCE '/${Project}/gateway' | fields @timestamp, statusCode, method, path, ip | filter statusCode in [401, 403, 429] | sort @timestamp desc | limit 20"}}
+          ]}
+        - { AlbName: !GetAtt LoadBalancer.LoadBalancerFullName }
+
+  XRayErrorsGroup:                 # API Gateway already sends traces (TracingEnabled); this group shows the failing ones
+    Type: AWS::XRay::Group
+    Properties:
+      GroupName: !Sub '${Project}-errors'
+      FilterExpression: 'fault = true OR error = true OR responsetime > 3'
+      InsightsConfiguration: { InsightsEnabled: true, NotificationsEnabled: false }
+
+  FisRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: fis.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: terminate-app-servers-only
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition: { StringEquals: { 'aws:ResourceTag/aws:autoscaling:groupName': !Sub '${Project}-asg' } }
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: '*'
+  KillOneAppServerExperiment:      # proves self-healing: terminate 1 app server, Auto Scaling must replace it
+    Type: AWS::FIS::ExperimentTemplate
+    Properties:
+      Description: Terminate one app server and check that Auto Scaling replaces it with no outage
+      RoleArn: !GetAtt FisRole.Arn
+      Targets:
+        oneAppServer:
+          ResourceType: aws:ec2:instance
+          ResourceTags: { 'aws:autoscaling:groupName': !Sub '${Project}-asg' }
+          Filters: [{ Path: State.Name, Values: [running] }]
+          SelectionMode: COUNT(1)
+      Actions:
+        terminate:
+          ActionId: aws:ec2:terminate-instances
+          Targets: { Instances: oneAppServer }
+      StopConditions:                # stop the experiment if users start seeing errors
+        - { Source: aws:cloudwatch:alarm, Value: !GetAtt Server5xxAlarm.Arn }
+      Tags: { Name: !Sub '${Project}-kill-one-app-server' }
+
+
 Outputs:
   WebsiteUrl:
     Description: The one public address (CloudFront, HTTPS)
@@ -1144,3 +1513,8 @@ Outputs:
   BackupVaultName: { Value: !Ref BackupVault }
   SnapshotPolicyId: { Value: !Ref SnapshotPolicy }
   AlertsTopicArn: { Value: !Ref AlertsTopic }
+  DashboardUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Project}'
+  LogArchiveBucketName: { Value: !Ref LogArchiveBucket }
+  TrailName: { Value: !Ref Trail }
+  FisExperimentTemplateId: { Value: !Ref KillOneAppServerExperiment }
