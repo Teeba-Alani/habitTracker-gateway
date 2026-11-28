@@ -1,7 +1,7 @@
 #!/bin/sh
 # One-shot job (docker compose service "aws-init"): creates the AWS resources the stack needs in Floci and
 # writes the Cognito ids to /config/cognito.env for the gateway. Safe to run again: it reuses what exists.
-# Each service's FULL AWS setup (alarms, IAM roles, lifecycle rules...) stays in its own repo (infra/ or scripts/).
+# The local stack also provisions Service A's 5xx alarm and its SNS action.
 set -eu
 
 echo "Waiting for Floci..."
@@ -55,4 +55,17 @@ for GROUP in /habit-tracker/gateway /habit-tracker/habits-service /habit-tracker
   aws logs put-retention-policy --log-group-name "$GROUP" --retention-in-days 14
 done
 echo "cloudwatch ready: 4 log groups"
+
+# --- Service A: publish an alert after five HTTP 5xx responses in five minutes ---
+ALERT_TOPIC_ARN=$(aws sns create-topic --name habit-tracker-alerts --query TopicArn --output text)
+aws logs put-metric-filter --log-group-name /habit-tracker/habits-service \
+  --filter-name habits-service-5xx \
+  --filter-pattern '{ $.event = "http_request" && $.status >= 500 && $.status < 600 }' \
+  --metric-transformations 'metricName=ServiceA5xx,metricNamespace=HabitTracker/ServiceA,metricValue=1,unit=Count'
+aws cloudwatch put-metric-alarm --alarm-name habit-tracker-habits-service-5xx \
+  --alarm-description 'Service A returned at least five HTTP 5xx responses in a five-minute period.' \
+  --namespace HabitTracker/ServiceA --metric-name ServiceA5xx --statistic Sum --period 300 \
+  --evaluation-periods 1 --threshold 5 --comparison-operator GreaterThanOrEqualToThreshold \
+  --treat-missing-data notBreaching --alarm-actions "$ALERT_TOPIC_ARN"
+echo "cloudwatch ready: Service A 5xx alarm and SNS action"
 echo "AWS setup done."

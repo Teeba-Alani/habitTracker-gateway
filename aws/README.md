@@ -35,14 +35,28 @@ Floci (local test) and to a real AWS account in **us-east-1** (CloudFront's WAF 
 | **AWS Artifact** | No API: compliance reports (SOC 1/2/3, ISO 27001, PCI DSS) are downloaded from the AWS console, Artifact → Reports |
 | **Testing tools** | X-Ray: API Gateway traces every request, group for failing / slow ones. FIS: experiment that terminates one app server and stops if users see 5xx errors (proves Auto Scaling self-healing) |
 
-## Deploy
+## Deploy on local Floci
+
+Use this mode for the course demo. PostgreSQL 16 runs on a dedicated emulated EC2 instance. With the local Floci environment running, fetch the service repos and build the images for the Floci registry.
+
+```bash
+bash scripts/get-services.sh
+bash aws/deploy.sh floci
+bash aws/push-images.sh floci
+```
+
+See [Tested on Floci](#tested-on-floci) for the instance startup and emulator verification details. The Service A filter counts HTTP `5xx` request events in `/habit-tracker/habits-service`. The alarm goes to `ALARM` at five or more events in five minutes, appears on the shared dashboard, and publishes to the shared SNS topic. An email subscription is optional.
+
+To enable Google Calendar, provide `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the shell environment for `aws/deploy.sh floci`. The template stores them in Floci Secrets Manager and outputs `GoogleRedirectUri`. Register the exact browser-reachable callback URL for this deployment in the Google OAuth client.
+
+## Deploy to an AWS account
 
 ```bash
 bash scripts/get-services.sh              # code of every service into ./services
 bash aws/deploy.sh aws                    # or: floci   (optional: ALERT_EMAIL=you@x.com ADMIN_EMAIL=...)
 bash aws/push-images.sh aws               # build the five images, push to ECR
 aws autoscaling start-instance-refresh --auto-scaling-group-name habit-tracker-asg   # servers pick up the images
-bash aws/verify.sh aws                    # 53 checks, plus snapshot, backup and scaling tests
+bash aws/verify.sh aws                    # includes backup and scaling tests
 ```
 
 The website is the `WebsiteUrl` output. The first admin is `admin@example.com` (or `ADMIN_EMAIL`); its password

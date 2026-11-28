@@ -111,7 +111,14 @@ for i in $(seq 1 30); do N=$(q autoscaling describe-auto-scaling-groups --auto-s
 check "scaled back in to 2 servers" "$N" 2
 
 echo "== Monitoring"
-check "alarms (servers, 5xx, API, WAF, database x3, security x3)" "$(q cloudwatch describe-alarms --alarm-name-prefix $STACK- --query 'length(MetricAlarms)')" 10
+check "alarms (servers, ALB and Service A 5xx, API, WAF, database x3, security x3)" "$(q cloudwatch describe-alarms --alarm-name-prefix $STACK- --query 'length(MetricAlarms)')" 11
+check "Service A 5xx log filter" "$(q logs describe-metric-filters --log-group-name "/$STACK/habits-service" --filter-name-prefix habits-service-5xx --query 'metricFilters[0].metricTransformations[0].metricName')" ServiceA5xx
+SERVICE_A_ALARM_TOPIC=$(q cloudwatch describe-alarms --alarm-names "$STACK-habits-service-5xx" --query 'MetricAlarms[0].AlarmActions[0]')
+if [[ $SERVICE_A_ALARM_TOPIC == arn:*:sns:* ]]; then
+  check "Service A 5xx alarm targets the shared SNS topic" "$SERVICE_A_ALARM_TOPIC" "$(res AlertsTopic)"
+else
+  no "Service A 5xx alarm has an SNS action"
+fi
 check "database server auto-recovery alarm" "$(q cloudwatch describe-alarms --alarm-names $STACK-db-auto-recover --query 'MetricAlarms[0].AlarmActions[0]' | grep -c ec2:recover)" 1
 check "CloudWatch dashboard (7 widgets)" "$(q cloudwatch get-dashboard --dashboard-name $STACK --query DashboardBody | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{console.log(JSON.parse(d).widgets.length)}catch{console.log(0)}})')" 7
 check "security metric filters on the trail (unauthorized calls, security changes, root use)" "$(q logs describe-metric-filters --log-group-name /$STACK/cloudtrail --query 'length(metricFilters)')" 3

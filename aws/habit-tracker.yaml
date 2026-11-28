@@ -1060,6 +1060,31 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertsTopic]
+  ServiceA5xxFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ServiceALogGroup
+      FilterName: habits-service-5xx
+      FilterPattern: '{ $.event = "http_request" && $.status >= 500 && $.status < 600 }'
+      MetricTransformations:
+        - MetricNamespace: HabitTracker/ServiceA
+          MetricName: ServiceA5xx
+          MetricValue: '1'
+          Unit: Count
+  ServiceA5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-habits-service-5xx'
+      AlarmDescription: Service A returned at least five HTTP 5xx responses in a five-minute period.
+      Namespace: HabitTracker/ServiceA
+      MetricName: ServiceA5xx
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
   Api4xxAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -1421,7 +1446,7 @@ Resources:
         - |
           {"widgets":[
            {"type":"alarm","x":0,"y":0,"width":24,"height":4,"properties":{"title":"Alarms","alarms":[
-             "${UnhealthyServersAlarm.Arn}","${Server5xxAlarm.Arn}","${Api4xxAlarm.Arn}","${WafBlockedAlarm.Arn}",
+             "${UnhealthyServersAlarm.Arn}","${Server5xxAlarm.Arn}","${ServiceA5xxAlarm.Arn}","${Api4xxAlarm.Arn}","${WafBlockedAlarm.Arn}",
              "${DbCpuAlarm.Arn}","${DbAutoRecoverAlarm.Arn}","${UnauthorizedApiCallsAlarm.Arn}","${SecurityChangesAlarm.Arn}","${RootUsageAlarm.Arn}"]}},
            {"type":"metric","x":0,"y":4,"width":12,"height":6,"properties":{"title":"Load balancer: requests, 5xx, response time","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[
              ["AWS/ApplicationELB","RequestCount","LoadBalancer","${AlbName}"],
