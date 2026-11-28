@@ -1,0 +1,121 @@
+# What every EC2 server in the Auto Scaling group runs (downloaded by the launch template's start script).
+# Same services as ../docker-compose.yml, but: images come from ECR, the database is RDS, AWS is real AWS
+# (credentials come from the instance role, so no keys anywhere) and there is no Floci and no local Postgres.
+# The start script writes .env next to this file from Secrets Manager; nothing secret is in this file.
+
+name: habit-tracker
+
+x-common: &common
+  AWS_REGION: ${AWS_REGION}
+  DATABASE_URL: ${DATABASE_URL}
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
+services:
+  # ---------- one-shot jobs (safe on every server, every start) ----------
+  migrate-a:
+    image: ${REGISTRY}/${PROJECT}/service-a:${IMAGE_TAG}
+    command: ["node", "scripts/migrate.js"]
+    environment: { DATABASE_URL: "${DATABASE_URL}" }
+    restart: on-failure:5            # two servers starting at once may race; the loser simply retries
+    logging: *logging
+  migrate-b:
+    image: ${REGISTRY}/${PROJECT}/service-b:${IMAGE_TAG}
+    command: ["node", "scripts/migrate.js"]
+    environment: { DATABASE_URL: "${DATABASE_URL}" }
+    restart: on-failure:5
+    logging: *logging
+  migrate-c:
+    image: ${REGISTRY}/${PROJECT}/service-c:${IMAGE_TAG}
+    command: ["node", "scripts/db-init.js"]
+    environment: { DATABASE_URL: "${DATABASE_URL}" }
+    restart: on-failure:5
+    logging: *logging
+  migrate-gateway:
+    image: ${REGISTRY}/${PROJECT}/gateway:${IMAGE_TAG}
+    command: ["node", "scripts/db-init.js"]
+    environment: { DATABASE_URL: "${DATABASE_URL}" }
+    restart: on-failure:5
+    logging: *logging
+  seed-admin:
+    image: ${REGISTRY}/${PROJECT}/gateway:${IMAGE_TAG}
+    command: ["node", "scripts/seed-admin.js"]
+    environment:
+      AWS_REGION: ${AWS_REGION}
+      DATABASE_URL: ${DATABASE_URL}
+      COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    depends_on: { migrate-gateway: { condition: service_completed_successfully } }
+    restart: on-failure:5
+    logging: *logging
+
+  # ---------- services ----------
+  service-a:
+    image: ${REGISTRY}/${PROJECT}/service-a:${IMAGE_TAG}
+    environment:
+      <<: *common
+      PORT: 3001
+      SERVICE_B_URL: http://service-b:3002
+      SERVICE_C_URL: http://service-c:3003
+      CLOUDWATCH_LOG_GROUP: /${PROJECT}/habits-service
+    depends_on: { migrate-a: { condition: service_completed_successfully } }
+    restart: unless-stopped
+    logging: *logging
+  service-b:
+    image: ${REGISTRY}/${PROJECT}/service-b:${IMAGE_TAG}
+    environment:
+      <<: *common
+      PORT: 3002
+      HABITS_SERVICE_URL: http://service-a:3001
+      CLOUDWATCH_LOG_GROUP: /${PROJECT}/streaks-service
+    depends_on: { migrate-b: { condition: service_completed_successfully } }
+    restart: unless-stopped
+    logging: *logging
+  service-c:
+    image: ${REGISTRY}/${PROJECT}/service-c:${IMAGE_TAG}
+    environment:
+      <<: *common
+      PORT: 3003
+      HABITS_SERVICE_URL: http://service-a:3001
+      STREAKS_SERVICE_URL: http://service-b:3002
+      FRONTEND_URL: ${PUBLIC_URL}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      GOOGLE_REDIRECT_URI: ${PUBLIC_URL}/api/integrations/google/callback
+      KMS_KEY_ID: ${KMS_KEY_ID}
+      BACKUP_BUCKET: ${BACKUP_BUCKET}
+      CLOUDWATCH_LOG_GROUP: /${PROJECT}/time-service
+    depends_on: { migrate-c: { condition: service_completed_successfully } }
+    restart: unless-stopped
+    logging: *logging
+  gateway:
+    image: ${REGISTRY}/${PROJECT}/gateway:${IMAGE_TAG}
+    environment:
+      <<: *common
+      PORT: 3000
+      HABITS_SERVICE_URL: http://service-a:3001
+      STREAKS_SERVICE_URL: http://service-b:3002
+      TIME_SERVICE_URL: http://service-c:3003
+      COGNITO_USER_POOL_ID: ${COGNITO_USER_POOL_ID}
+      COGNITO_CLIENT_ID: ${COGNITO_CLIENT_ID}
+      CORS_ORIGIN: ${PUBLIC_URL}
+      TRUST_PROXY: "true"
+      CLOUDWATCH_LOG_GROUP: /${PROJECT}/gateway
+    depends_on:
+      migrate-gateway: { condition: service_completed_successfully }
+      seed-admin: { condition: service_completed_successfully }
+    restart: unless-stopped
+    logging: *logging
+
+  # ---------- website: the only port the load balancer talks to ----------
+  frontend:
+    image: ${REGISTRY}/${PROJECT}/frontend:${IMAGE_TAG}
+    environment: { API_UPSTREAM: "http://gateway:3000" }
+    ports: ["8080:8080"]
+    depends_on: [gateway]
+    restart: unless-stopped
+    logging: *logging

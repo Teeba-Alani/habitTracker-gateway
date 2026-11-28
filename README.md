@@ -62,6 +62,12 @@ docker compose down -v                  # stop AND delete all data (fresh start)
 Port already in use (for example 8080)? Change `FRONTEND_PORT`, `GATEWAY_PORT` or `FLOCI_PORT` in `.env`.
 Already have the repos somewhere else? Point to them in `.env`, e.g. `SERVICE_A_CONTEXT=../habits-service`.
 
+## On AWS
+
+The `aws/` folder deploys the whole system to AWS with one CloudFormation template: VPC, EC2 Auto Scaling
+behind a load balancer, CloudFront, API Gateway, WAF, Shield, PostgreSQL on its own EC2 server, IAM, scheduled
+snapshots and AWS Backup. See [aws/README.md](aws/README.md).
+
 ## Google Calendar (optional)
 
 Create an OAuth client (type *Web application*) in Google Cloud with the redirect URI

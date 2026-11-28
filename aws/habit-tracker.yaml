@@ -1,0 +1,1146 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Habit Tracker (Group 03) on AWS: VPC over 2 AZs, EC2 Auto Scaling behind an Application Load Balancer,
+  CloudFront + API Gateway in front, WAF everywhere, PostgreSQL on its own EC2 server, Cognito, KMS, Secrets Manager,
+  CloudWatch alarms, and scheduled backups (DLM EBS snapshots + AWS Backup). Deploy in us-east-1
+  (CloudFront WAF ACLs must live there). See aws/README.md.
+
+Parameters:
+  Project:
+    Type: String
+    Default: habit-tracker
+    AllowedPattern: '[a-z][a-z0-9-]{2,20}'
+  AmiId:
+    Type: String
+    Description: Amazon Linux 2023 x86_64 AMI (aws/deploy.sh looks it up for you).
+  InstanceType:
+    Type: String
+    Default: t3.small
+  MinSize: { Type: Number, Default: 2, MinValue: 1 }
+  DesiredCapacity: { Type: Number, Default: 2, MinValue: 1 }
+  MaxSize: { Type: Number, Default: 4, MinValue: 1 }
+  CpuTargetPercent: { Type: Number, Default: 50, MinValue: 10, MaxValue: 90 }
+  DbInstanceType:
+    Type: String
+    Default: t3.small
+    Description: The PostgreSQL server (one EC2 instance, outside the Auto Scaling group).
+  DbVolumeSize:
+    Type: Number
+    Default: 20
+    MinValue: 10
+    Description: GB for the database disk (a separate encrypted EBS volume, snapshotted on schedule).
+  OriginSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Random value CloudFront and API Gateway send in X-Origin-Verify; the load balancer refuses requests without it.
+  AdminEmail:
+    Type: String
+    Default: admin@example.com
+  GoogleClientId:
+    Type: String
+    Default: ''
+    NoEcho: true
+  GoogleClientSecret:
+    Type: String
+    Default: ''
+    NoEcho: true
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail for alarm notifications.
+  ImageTag:
+    Type: String
+    Default: latest
+  ComposeUrl:
+    Type: String
+    Default: https://raw.githubusercontent.com/Teeba-Alani/habitTracker-gateway/main/aws/docker-compose.ec2.yml
+  EnableShieldAdvanced:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Shield Standard is always on and free. Shield Advanced costs USD 3,000/month and needs a subscription first.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  ShieldAdvanced: !Equals [!Ref EnableShieldAdvanced, 'true']
+
+Resources:
+  # =====================================================================================================
+  # 1. Network (VPC): 2 AZs. Public = load balancer + NAT. App = EC2 app servers. Db = PostgreSQL server.
+  #    App and Db subnets have no public IPs and accept no connections from the internet.
+  # =====================================================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub '${Project}-vpc' }]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties: { Tags: [{ Key: Name, Value: !Sub '${Project}-igw' }] }
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway }
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-public-a' }]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-public-b' }]
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-app-a' }]
+  AppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-app-b' }]
+  DbSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.20.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-db-a' }]
+  DbSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.21.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${Project}-db-b' }]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${Project}-public-rt' }] }
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties: { RouteTableId: !Ref PublicRouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref InternetGateway }
+  PublicSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable }
+  PublicSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable }
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties: { Domain: vpc }
+  NatGateway:                       # EC2 instances reach ECR / Secrets Manager / Cognito through it, never directly
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{ Key: Name, Value: !Sub '${Project}-nat' }]
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${Project}-app-rt' }] }
+  AppDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties: { RouteTableId: !Ref AppRouteTable, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NatGateway }
+  AppSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppSubnetA, RouteTableId: !Ref AppRouteTable }
+  AppSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppSubnetB, RouteTableId: !Ref AppRouteTable }
+  DbRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: !Sub '${Project}-db-rt' }] }
+  DbDefaultRoute:                   # outbound only (package updates, Secrets Manager); nothing can connect in
+    Type: AWS::EC2::Route
+    Properties: { RouteTableId: !Ref DbRouteTable, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NatGateway }
+  DbSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref DbSubnetA, RouteTableId: !Ref DbRouteTable }
+  DbSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref DbSubnetB, RouteTableId: !Ref DbRouteTable }
+  S3Endpoint:                       # S3 traffic (ECR layers, backups) stays inside AWS
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRouteTable, !Ref DbRouteTable]
+
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/vpc-flow-logs', RetentionInDays: 30 }
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: vpc-flow-logs.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: [!GetAtt FlowLogGroup.Arn, !Sub '${FlowLogGroup.Arn}:*']
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: REJECT            # refused connections: who tried to get in
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+
+  # Security groups: internet -> ALB (80) -> app EC2 (8080 only from the ALB) -> database EC2 (5432 only from app EC2)
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer. Port 80 from CloudFront / API Gateway (requests without the origin secret get 403).
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{ IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }]
+      Tags: [{ Key: Name, Value: !Sub '${Project}-alb-sg' }]
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 app servers. Only the load balancer may connect, only on 8080.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{ IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSecurityGroup }]
+      Tags: [{ Key: Name, Value: !Sub '${Project}-app-sg' }]
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL server. Only the app servers may connect, only on 5432. No SSH (Session Manager instead).
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: [{ IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSecurityGroup }]
+      Tags: [{ Key: Name, Value: !Sub '${Project}-db-sg' }]
+
+  # =====================================================================================================
+  # 2. Shared security services: KMS key, secrets, Cognito
+  # =====================================================================================================
+  DataKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub '${Project}: encrypts the database, secrets, backups and Google tokens'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountAdmins
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+  DataKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties: { AliasName: !Sub 'alias/${Project}-data', TargetKeyId: !Ref DataKey }
+
+  AppSecret:                        # generated by AWS: nobody ever types or sees the internal token
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${Project}/app'
+      KmsKeyId: !Ref DataKey
+      GenerateSecretString:
+        SecretStringTemplate: '{"purpose":"gateway-to-service token (X-Internal-Token)"}'
+        GenerateStringKey: INTERNAL_TOKEN
+        PasswordLength: 64
+        ExcludePunctuation: true
+  AdminSecret:                      # the first admin's password, generated by AWS (the e-mail is not secret: AdminEmail)
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${Project}/admin'
+      KmsKeyId: !Ref DataKey
+      GenerateSecretString:
+        SecretStringTemplate: '{"purpose":"first admin account"}'
+        GenerateStringKey: ADMIN_PASSWORD
+        PasswordLength: 24
+        ExcludePunctuation: true
+        RequireEachIncludedType: true
+  GoogleSecret:                     # empty until someone creates the Google OAuth client
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${Project}/google'
+      KmsKeyId: !Ref DataKey
+      SecretString: !Sub '{"GOOGLE_CLIENT_ID":"${GoogleClientId}","GOOGLE_CLIENT_SECRET":"${GoogleClientSecret}"}'
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${Project}-users'
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy: { MinimumLength: 10, RequireNumbers: true, RequireLowercase: false, RequireUppercase: false, RequireSymbols: false }
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${Project}-web'
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      AccessTokenValidity: 1
+      TokenValidityUnits: { AccessToken: hours }
+      PreventUserExistenceErrors: ENABLED
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: { UserPoolId: !Ref UserPool, GroupName: admin, Description: Platform administrators }
+
+  # =====================================================================================================
+  # 3. Database: PostgreSQL 16 on ONE dedicated EC2 server (not in the Auto Scaling group: every app server
+  #    must see the same data). Private subnet, encrypted data disk, SSL-only connections from the app
+  #    subnets, password generated into Secrets Manager. Tables per service: habits.*, streaks_*, time_*, gw_*.
+  # =====================================================================================================
+  DbSecret:                          # generated by AWS; the app servers and the database server read it
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${Project}/database'
+      KmsKeyId: !Ref DataKey
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"habitapp","dbname":"habittracker"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+  DbDataVolume:                      # the data lives here, not on the server's root disk
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Snapshot         # deleting the stack still leaves a final snapshot of the data
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      AvailabilityZone: !GetAtt DbSubnetA.AvailabilityZone
+      Size: !Ref DbVolumeSize
+      VolumeType: gp3
+      Encrypted: true
+      KmsKeyId: !Ref DataKey
+      Tags: [{ Key: Name, Value: !Sub '${Project}-db-data' }, { Key: Backup, Value: daily }]
+  DbInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Project}-db-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: !Sub '${Project}-db-least-privilege'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadDbSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DbSecret
+              - Sid: UseProjectKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey]
+                Resource: !GetAtt DataKey.Arn
+              - Sid: WriteAndReadDumps
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${BackupBucket.Arn}/db-dumps/*'
+              - Sid: ListDumps
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BackupBucket.Arn
+                Condition: { StringLike: { 's3:prefix': ['db-dumps/*'] } }
+  DbInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref DbInstanceRole] }
+  DbServer:
+    Type: AWS::EC2::Instance
+    DependsOn: DbDefaultRoute
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref DbInstanceType
+      SubnetId: !Ref DbSubnetA
+      SecurityGroupIds: [!Ref DbSecurityGroup]
+      IamInstanceProfile: !Ref DbInstanceProfile
+      Monitoring: true
+      MetadataOptions: { HttpTokens: required }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 10, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      Volumes: [{ Device: /dev/sdf, VolumeId: !Ref DbDataVolume }]
+      Tags: [{ Key: Name, Value: !Sub '${Project}-db' }, { Key: Backup, Value: daily }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # Installs PostgreSQL 16 on the data disk, allows only SSL logins from the app subnets,
+          # and schedules a nightly encrypted dump to S3.
+          set -euo pipefail
+          for i in 1 2 3 4 5; do dnf install -y postgresql16-server postgresql16 jq cronie && break; sleep 15; done
+          VOL=${DbDataVolume}
+          for i in $(seq 1 60); do
+            for d in /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo $VOL | tr -d -) /dev/sdf /dev/xvdf; do
+              [ -e "$d" ] && DEV=$(readlink -f "$d") && break 2
+            done
+            sleep 5
+          done
+          blkid "$DEV" >/dev/null 2>&1 || mkfs -t xfs "$DEV"       # format only a brand-new disk
+          mkdir -p /var/lib/pgsql
+          UUID=$(blkid -s UUID -o value "$DEV")
+          grep -q "$UUID" /etc/fstab || echo "UUID=$UUID /var/lib/pgsql xfs defaults,nofail 0 2" >> /etc/fstab
+          mount -a && chown postgres:postgres /var/lib/pgsql
+          [ -f /var/lib/pgsql/data/PG_VERSION ] || postgresql-setup --initdb
+          DATA=/var/lib/pgsql/data
+          if [ ! -f $DATA/server.key ]; then
+            openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=${Project}-db" \
+              -keyout $DATA/server.key -out $DATA/server.crt
+            chown postgres:postgres $DATA/server.*
+            chmod 600 $DATA/server.key
+          fi
+          printf "%s\n" "listen_addresses = '*'" "ssl = on" "password_encryption = 'scram-sha-256'" \
+            "log_connections = on" "log_disconnections = on" > $DATA/habit.conf
+          grep -q habit.conf $DATA/postgresql.conf || echo "include 'habit.conf'" >> $DATA/postgresql.conf
+          printf "%s\n" "local   all          postgres                   peer" \
+            "hostssl habittracker habitapp   10.20.10.0/24   scram-sha-256" \
+            "hostssl habittracker habitapp   10.20.11.0/24   scram-sha-256" > $DATA/pg_hba.conf
+          chown postgres:postgres $DATA/habit.conf $DATA/pg_hba.conf
+          systemctl enable postgresql
+          systemctl restart postgresql
+          SECRET=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DbSecret} --query SecretString --output text)
+          export PGPASS_NEW=$(echo "$SECRET" | jq -r .password)
+          sudo -u postgres --preserve-env=PGPASS_NEW psql -v ON_ERROR_STOP=1 \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'habitapp') THEN CREATE ROLE habitapp LOGIN; END IF; END \$\$;" \
+            -c "ALTER ROLE habitapp PASSWORD '$PGPASS_NEW';"
+          sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'habittracker'" | grep -q 1 || \
+            sudo -u postgres createdb -O habitapp habittracker
+          unset PGPASS_NEW
+          # Nightly logical backup (consistent, restorable with pg_restore), encrypted with the project key
+          printf "%s\n" "#!/bin/bash" "set -euo pipefail" \
+            "sudo -u postgres pg_dump -Fc habittracker | aws s3 cp - s3://${BackupBucket}/db-dumps/habittracker-\$(date -u +%Y-%m-%dT%H%M).dump --region ${AWS::Region} --sse aws:kms --sse-kms-key-id ${DataKey}" \
+            > /usr/local/bin/db-dump.sh
+          chmod 700 /usr/local/bin/db-dump.sh
+          echo "30 1 * * * root /usr/local/bin/db-dump.sh" > /etc/cron.d/db-dump
+          systemctl enable --now crond
+
+  # =====================================================================================================
+  # 4. Images (ECR), logs, backup bucket
+  # =====================================================================================================
+  GatewayRepository:
+    Type: AWS::ECR::Repository
+    Properties: { RepositoryName: !Sub '${Project}/gateway', ImageScanningConfiguration: { ScanOnPush: true }, EncryptionConfiguration: { EncryptionType: AES256 } }
+  ServiceARepository:
+    Type: AWS::ECR::Repository
+    Properties: { RepositoryName: !Sub '${Project}/service-a', ImageScanningConfiguration: { ScanOnPush: true }, EncryptionConfiguration: { EncryptionType: AES256 } }
+  ServiceBRepository:
+    Type: AWS::ECR::Repository
+    Properties: { RepositoryName: !Sub '${Project}/service-b', ImageScanningConfiguration: { ScanOnPush: true }, EncryptionConfiguration: { EncryptionType: AES256 } }
+  ServiceCRepository:
+    Type: AWS::ECR::Repository
+    Properties: { RepositoryName: !Sub '${Project}/service-c', ImageScanningConfiguration: { ScanOnPush: true }, EncryptionConfiguration: { EncryptionType: AES256 } }
+  FrontendRepository:
+    Type: AWS::ECR::Repository
+    Properties: { RepositoryName: !Sub '${Project}/frontend', ImageScanningConfiguration: { ScanOnPush: true }, EncryptionConfiguration: { EncryptionType: AES256 } }
+
+  GatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/gateway', RetentionInDays: 30 }
+  ServiceALogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/habits-service', RetentionInDays: 30 }
+  ServiceBLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/streaks-service', RetentionInDays: 30 }
+  ServiceCLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/time-service', RetentionInDays: 30 }
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub '/${Project}/api-gateway-access', RetentionInDays: 30 }
+
+  BackupBucket:                      # service-c's table exports (scripts/backup.js)
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub '${Project}-backups-${AWS::AccountId}'
+      VersioningConfiguration: { Status: Enabled }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, IgnorePublicAcls: true, BlockPublicPolicy: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms', KMSMasterKeyID: !GetAtt DataKey.Arn }
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: backups-to-glacier-then-expire
+            Status: Enabled
+            Prefix: backups/
+            Transitions: [{ TransitionInDays: 30, StorageClass: GLACIER }]
+            ExpirationInDays: 365
+          - Id: database-dumps-35-days
+            Status: Enabled
+            Prefix: db-dumps/
+            ExpirationInDays: 35
+
+  # =====================================================================================================
+  # 5. IAM for the EC2 servers: only what the containers need, each on its own resource (no "Resource": "*"
+  #    except ecr:GetAuthorizationToken, which AWS does not allow to scope).
+  # =====================================================================================================
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Project}-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore   # Session Manager instead of SSH: no port 22 anywhere
+      Policies:
+        - PolicyName: !Sub '${Project}-least-privilege'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: PullOwnImages
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: [!GetAtt GatewayRepository.Arn, !GetAtt ServiceARepository.Arn, !GetAtt ServiceBRepository.Arn, !GetAtt ServiceCRepository.Arn, !GetAtt FrontendRepository.Arn]
+              - Sid: ReadOwnSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref AppSecret, !Ref AdminSecret, !Ref GoogleSecret, !Ref DbSecret]
+              - Sid: UseProjectKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey]
+                Resource: !GetAtt DataKey.Arn
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource:
+                  - !Sub '${GatewayLogGroup.Arn}'
+                  - !Sub '${ServiceALogGroup.Arn}'
+                  - !Sub '${ServiceBLogGroup.Arn}'
+                  - !Sub '${ServiceCLogGroup.Arn}'
+              - Sid: GatewayManagesUsers
+                Effect: Allow
+                Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminSetUserPassword, cognito-idp:AdminAddUserToGroup, cognito-idp:AdminGetUser, cognito-idp:AdminDisableUser, cognito-idp:AdminEnableUser, cognito-idp:AdminUserGlobalSignOut, cognito-idp:AdminDeleteUser, cognito-idp:AdminListGroupsForUser]
+                Resource: !GetAtt UserPool.Arn
+              - Sid: OwnBackups
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${BackupBucket.Arn}/backups/*'
+              - Sid: ListOwnBackups
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BackupBucket.Arn
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref InstanceRole] }
+
+  # =====================================================================================================
+  # 6. Compute: launch template + Auto Scaling group (private subnets, 2 AZs) behind the load balancer
+  # =====================================================================================================
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${Project}-app'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 2 }   # IMDSv2 only
+        Monitoring: { Enabled: true }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{ Key: Name, Value: !Sub '${Project}-app' }, { Key: Backup, Value: none }]
+          - ResourceType: volume
+            Tags: [{ Key: Name, Value: !Sub '${Project}-app-disk' }, { Key: Backup, Value: none }]
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Runs once when a server starts: installs Docker, reads the secrets with the instance role
+              # (nothing secret is in this script) and starts the containers from ECR.
+              set -euo pipefail
+              for i in 1 2 3 4 5; do dnf install -y docker jq && break; sleep 15; done   # retry: mirrors can be briefly out of sync
+              systemctl enable --now docker
+              mkdir -p /usr/local/lib/docker/cli-plugins
+              curl -fsSL https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64 \
+                -o /usr/local/lib/docker/cli-plugins/docker-compose
+              chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+              REGISTRY=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+              aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin $REGISTRY
+              APP=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${AppSecret} --query SecretString --output text)
+              ADMIN=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${AdminSecret} --query SecretString --output text)
+              GOOGLE=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${GoogleSecret} --query SecretString --output text)
+              DB=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${DbSecret} --query SecretString --output text)
+              DB_USER=$(echo "$DB" | jq -r .username); DB_PASS=$(echo "$DB" | jq -r '.password | @uri')
+              mkdir -p /opt/habit-tracker && cd /opt/habit-tracker
+              umask 077
+              cat > .env <<EOF
+              REGISTRY=$REGISTRY
+              PROJECT=${Project}
+              IMAGE_TAG=${ImageTag}
+              AWS_REGION=${AWS::Region}
+              DATABASE_URL=postgresql://$DB_USER:$DB_PASS@${DbServer.PrivateIp}:5432/habittracker?sslmode=no-verify
+              INTERNAL_TOKEN=$(echo "$APP" | jq -r .INTERNAL_TOKEN)
+              GOOGLE_CLIENT_ID=$(echo "$GOOGLE" | jq -r .GOOGLE_CLIENT_ID)
+              GOOGLE_CLIENT_SECRET=$(echo "$GOOGLE" | jq -r .GOOGLE_CLIENT_SECRET)
+              ADMIN_EMAIL=${AdminEmail}
+              ADMIN_PASSWORD=$(echo "$ADMIN" | jq -r .ADMIN_PASSWORD)
+              COGNITO_USER_POOL_ID=${UserPool}
+              COGNITO_CLIENT_ID=${UserPoolClient}
+              KMS_KEY_ID=${DataKey}
+              BACKUP_BUCKET=${BackupBucket}
+              PUBLIC_URL=https://${Distribution.DomainName}
+              EOF
+              curl -fsSL "${ComposeUrl}" -o docker-compose.yml
+              docker compose pull
+              docker compose up -d
+            - {}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${Project}-web'
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: '200' }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${Project}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true' }
+        - { Key: idle_timeout.timeout_seconds, Value: '60' }
+  Listener:                          # anything that did not come through CloudFront / API Gateway: 403
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: { StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden }
+  ListenerRuleFromCdn:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig: { HttpHeaderName: X-Origin-Verify, Values: [!Ref OriginSecret] }
+      Actions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [AppDefaultRoute]
+    Properties:
+      AutoScalingGroupName: !Sub '${Project}-asg'
+      VPCZoneIdentifier: [!Ref AppSubnetA, !Ref AppSubnetB]
+      LaunchTemplate: { LaunchTemplateId: !Ref LaunchTemplate, Version: !GetAtt LaunchTemplate.LatestVersionNumber }
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      MetricsCollection: [{ Granularity: 1Minute }]
+      Tags: [{ Key: Name, Value: !Sub '${Project}-app', PropagateAtLaunch: true }]
+  CpuScalingPolicy:                  # adds servers above the CPU target, removes them below it
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: { PredefinedMetricType: ASGAverageCPUUtilization }
+        TargetValue: !Ref CpuTargetPercent
+
+  # =====================================================================================================
+  # 7. WAF (+ Shield). Regional ACL: load balancer and API Gateway. Global ACL: CloudFront.
+  # =====================================================================================================
+  RegionalWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${Project}-regional'
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub '${Project}-regional' }
+      Rules:
+        - Name: rate-limit-per-ip
+          Priority: 0
+          Action: { Block: {} }
+          Statement: { RateBasedStatement: { Limit: 1000, AggregateKeyType: IP } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit-per-ip }
+        - Name: aws-common
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesCommonRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-common }
+        - Name: aws-known-bad-inputs
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-known-bad-inputs }
+        - Name: aws-sql-injection
+          Priority: 3
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-sql-injection }
+  AlbWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties: { ResourceArn: !Ref LoadBalancer, WebACLArn: !GetAtt RegionalWebAcl.Arn }
+
+  CloudFrontWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub '${Project}-cloudfront'
+      Scope: CLOUDFRONT
+      DefaultAction: { Allow: {} }
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub '${Project}-cloudfront' }
+      Rules:
+        - Name: rate-limit-per-ip
+          Priority: 0
+          Action: { Block: {} }
+          Statement: { RateBasedStatement: { Limit: 2000, AggregateKeyType: IP } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: cf-rate-limit-per-ip }
+        - Name: aws-ip-reputation
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesAmazonIpReputationList } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: cf-ip-reputation }
+        - Name: aws-common
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesCommonRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: cf-common }
+
+  # =====================================================================================================
+  # 8. API Gateway (REST): /api/* with throttling, access logs, WAF and a Cognito check before the app.
+  #    Open routes: sign-up / sign-in (/api/auth/*), health, and Google's callback. The gateway service
+  #    checks every token again (defence in depth).
+  # =====================================================================================================
+  ApiGatewayLogsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: apigateway.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs]
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties: { CloudWatchRoleArn: !GetAtt ApiGatewayLogsRole.Arn }
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${Project}-api'
+      EndpointConfiguration: { Types: [REGIONAL] }
+      DisableExecuteApiEndpoint: false
+  CognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      RestApiId: !Ref RestApi
+      Name: cognito
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs: [!GetAtt UserPool.Arn]
+  ApiRoot:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !GetAtt RestApi.RootResourceId, PathPart: api }
+  ApiProxy:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !Ref ApiRoot, PathPart: '{proxy+}' }
+  ApiAuth:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !Ref ApiRoot, PathPart: auth }
+  ApiAuthProxy:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !Ref ApiAuth, PathPart: '{proxy+}' }
+  ApiIntegrations:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !Ref ApiRoot, PathPart: integrations }
+  ApiGoogle:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !Ref ApiIntegrations, PathPart: google }
+  ApiGoogleCallback:
+    Type: AWS::ApiGateway::Resource
+    Properties: { RestApiId: !Ref RestApi, ParentId: !Ref ApiGoogle, PathPart: callback }
+
+  ProtectedMethod:                   # everything under /api/ except the routes below: valid Cognito token required
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ApiProxy
+      HttpMethod: ANY
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      AuthorizationScopes: [aws.cognito.signin.user.admin]   # accepts Cognito access tokens
+      RequestParameters: { method.request.path.proxy: true }
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        Uri: !Sub 'http://${LoadBalancer.DNSName}/api/{proxy}'
+        RequestParameters:
+          integration.request.path.proxy: method.request.path.proxy
+          integration.request.header.X-Origin-Verify: !Sub "'${OriginSecret}'"
+        TimeoutInMillis: 29000
+  AuthMethod:                        # sign-up, sign-in, sign-out: no token yet
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ApiAuthProxy
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      RequestParameters: { method.request.path.proxy: true }
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        Uri: !Sub 'http://${LoadBalancer.DNSName}/api/auth/{proxy}'
+        RequestParameters:
+          integration.request.path.proxy: method.request.path.proxy
+          integration.request.header.X-Origin-Verify: !Sub "'${OriginSecret}'"
+  GoogleCallbackMethod:              # Google sends the user back here without our token
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ApiGoogleCallback
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: GET
+        Uri: !Sub 'http://${LoadBalancer.DNSName}/api/integrations/google/callback'
+        RequestParameters:
+          integration.request.header.X-Origin-Verify: !Sub "'${OriginSecret}'"
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [ProtectedMethod, AuthMethod, GoogleCallbackMethod]
+    Properties: { RestApiId: !Ref RestApi }
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    DependsOn: ApiGatewayAccount
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+      TracingEnabled: true
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","method":"$context.httpMethod","path":"$context.path","status":"$context.status","latencyMs":"$context.responseLatency","user":"$context.authorizer.claims.sub"}'
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 100
+          ThrottlingRateLimit: 50
+          MetricsEnabled: true
+          LoggingLevel: ERROR
+  ApiWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Sub 'arn:aws:apigateway:${AWS::Region}::/restapis/${RestApi}/stages/${ApiStage}'
+      WebACLArn: !GetAtt RegionalWebAcl.Arn
+
+  # =====================================================================================================
+  # 9. CloudFront: the one public address. HTTPS for visitors, website from the load balancer,
+  #    /api/* through API Gateway. Shield Standard protects it automatically.
+  # =====================================================================================================
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub '${Project} website and API'
+        Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        WebACLId: !GetAtt CloudFrontWebAcl.Arn
+        Origins:
+          - Id: website
+            DomainName: !GetAtt LoadBalancer.DNSName
+            CustomOriginConfig: { OriginProtocolPolicy: http-only, HTTPPort: 80 }
+            OriginCustomHeaders: [{ HeaderName: X-Origin-Verify, HeaderValue: !Ref OriginSecret }]
+          - Id: api
+            DomainName: !Sub '${RestApi}.execute-api.${AWS::Region}.amazonaws.com'
+            OriginPath: /prod
+            CustomOriginConfig: { OriginProtocolPolicy: https-only, HTTPSPort: 443, OriginSSLProtocols: [TLSv1.2] }
+        DefaultCacheBehavior:
+          TargetOriginId: website
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad        # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+
+  ShieldProtectionCloudFront:
+    Type: AWS::Shield::Protection
+    Condition: ShieldAdvanced
+    Properties:
+      Name: !Sub '${Project}-cloudfront'
+      ResourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+  ShieldProtectionAlb:
+    Type: AWS::Shield::Protection
+    Condition: ShieldAdvanced
+    Properties:
+      Name: !Sub '${Project}-alb'
+      ResourceArn: !Ref LoadBalancer
+
+  # =====================================================================================================
+  # 10. Backup and recovery
+  #   - App servers hold no data (rebuilt from the launch template); everything below is for the database server
+  #   - pg_dump every night at 01:30 UTC to S3 (KMS-encrypted, 35 days then deleted): consistent, restorable with pg_restore
+  #   - Final snapshot of the data disk when the stack is deleted
+  #   - DLM: scheduled EBS snapshots of the disks tagged Backup=daily (daily 7, weekly 4)
+  #   - AWS Backup: daily (35 days) and monthly (365 days) recovery points of the whole database server,
+  #     in a KMS-encrypted vault
+  # =====================================================================================================
+  DlmRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: dlm.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole]
+  SnapshotPolicy:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: !Sub '${Project} scheduled EBS snapshots'   # DLM allows only letters, digits, spaces, _ and -
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt DlmRole.Arn
+      PolicyDetails:
+        PolicyType: EBS_SNAPSHOT_MANAGEMENT
+        ResourceTypes: [VOLUME]
+        TargetTags: [{ Key: Backup, Value: daily }]
+        Schedules:
+          - Name: daily-0300-keep-7
+            CopyTags: true
+            TagsToAdd: [{ Key: SnapshotType, Value: daily }]
+            CreateRule: { Interval: 24, IntervalUnit: HOURS, Times: ['03:00'] }
+            RetainRule: { Count: 7 }
+          - Name: weekly-sunday-keep-4
+            CopyTags: true
+            TagsToAdd: [{ Key: SnapshotType, Value: weekly }]
+            CreateRule: { CronExpression: 'cron(0 4 ? * SUN *)' }
+            RetainRule: { Count: 4 }
+
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    Properties:
+      BackupVaultName: !Sub '${Project}-vault'
+      EncryptionKeyArn: !GetAtt DataKey.Arn
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub '${Project}-plan'
+        BackupPlanRule:
+          - RuleName: daily-keep-35-days
+            TargetBackupVault: !Ref BackupVault
+            ScheduleExpression: 'cron(0 3 * * ? *)'
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 180
+            Lifecycle: { DeleteAfterDays: 35 }
+          - RuleName: monthly-keep-1-year
+            TargetBackupVault: !Ref BackupVault
+            ScheduleExpression: 'cron(0 5 1 * ? *)'
+            Lifecycle: { MoveToColdStorageAfterDays: 30, DeleteAfterDays: 365 }
+  BackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: backup.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores
+  BackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: database-server
+        IamRoleArn: !GetAtt BackupRole.Arn
+        ListOfTags: [{ ConditionType: STRINGEQUALS, ConditionKey: Backup, ConditionValue: daily }]
+
+  # =====================================================================================================
+  # 11. Monitoring: alarms -> SNS topic (-> e-mail)
+  # =====================================================================================================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: !Sub '${Project}-alerts', KmsMasterKeyId: alias/aws/sns }
+  AlertsEmail:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties: { TopicArn: !Ref AlertsTopic, Protocol: email, Endpoint: !Ref AlertEmail }
+
+  UnhealthyServersAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-unhealthy-servers'
+      AlarmDescription: At least one server fails the load balancer health check.
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - { Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  Server5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-server-5xx'
+      AlarmDescription: More than 10 server errors (5xx) from the app in 5 minutes.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions: [{ Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  Api4xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-api-rejected'
+      AlarmDescription: Many refused API calls (401/403/429) in 5 minutes - possible attack.
+      Namespace: AWS/ApiGateway
+      MetricName: 4XXError
+      Dimensions: [{ Name: ApiName, Value: !Sub '${Project}-api' }, { Name: Stage, Value: prod }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-db-cpu'
+      AlarmDescription: Database server CPU above 80% for 10 minutes.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: InstanceId, Value: !Ref DbServer }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertsTopic]
+  DbAutoRecoverAlarm:               # if the hardware under the database server fails, AWS moves it (same IP, same disk)
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-db-auto-recover'
+      AlarmDescription: Database server failed the AWS system check - recover it automatically.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions: [{ Name: InstanceId, Value: !Ref DbServer }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Sub 'arn:aws:automate:${AWS::Region}:ec2:recover', !Ref AlertsTopic]
+  DbDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-db-instance-check'
+      AlarmDescription: Database server failed its own status check (operating system / disk) - reboot it.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions: [{ Name: InstanceId, Value: !Ref DbServer }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Sub 'arn:aws:automate:${AWS::Region}:ec2:reboot', !Ref AlertsTopic]
+  WafBlockedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Project}-waf-blocked'
+      AlarmDescription: WAF blocked more than 100 requests in 5 minutes.
+      Namespace: AWS/WAFV2
+      MetricName: BlockedRequests
+      Dimensions:
+        - { Name: WebACL, Value: !Sub '${Project}-regional' }
+        - { Name: Region, Value: !Ref 'AWS::Region' }
+        - { Name: Rule, Value: ALL }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+  BackupFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Tell us when a backup or snapshot fails.
+      EventPattern:
+        source: [aws.backup]
+        detail-type: [Backup Job State Change]
+        detail: { state: [FAILED, ABORTED, EXPIRED] }
+      Targets: [{ Arn: !Ref AlertsTopic, Id: alerts }]
+
+Outputs:
+  WebsiteUrl:
+    Description: The one public address (CloudFront, HTTPS)
+    Value: !Sub 'https://${Distribution.DomainName}'
+  ApiGatewayUrl:
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod'
+  LoadBalancerDns:
+    Description: Refuses requests that did not come through CloudFront / API Gateway
+    Value: !GetAtt LoadBalancer.DNSName
+  GoogleRedirectUri:
+    Description: Put this in the Google OAuth client
+    Value: !Sub 'https://${Distribution.DomainName}/api/integrations/google/callback'
+  UserPoolId: { Value: !Ref UserPool }
+  UserPoolClientId: { Value: !Ref UserPoolClient }
+  DatabaseServerId: { Value: !Ref DbServer }
+  DatabaseServerPrivateIp: { Value: !GetAtt DbServer.PrivateIp }
+  DatabaseDataVolumeId: { Value: !Ref DbDataVolume }
+  EcrRegistry: { Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com' }
+  AutoScalingGroupName: { Value: !Ref AutoScalingGroup }
+  BackupVaultName: { Value: !Ref BackupVault }
+  SnapshotPolicyId: { Value: !Ref SnapshotPolicy }
+  AlertsTopicArn: { Value: !Ref AlertsTopic }
